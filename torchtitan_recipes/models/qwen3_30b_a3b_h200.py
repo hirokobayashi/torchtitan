@@ -220,6 +220,32 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep(steps: int = 10) -> Trainer.Config
     return config
 
 
+def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08(steps: int = 10) -> Trainer.Config:
+    """HybridEP arm with non-blocking capacity factor 0.8.
+
+    Smaller fused-permute output buffer (0.8 x worst-case) — with the aux-loss
+    load balancer keeping expert loads near-uniform, tokens beyond the capacity
+    limit should be rare; trades a tiny drop risk for less aux traffic.
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep(steps=steps)
+    for layer in config.model.layers:
+        layer.feed_forward.routed_experts.token_dispatcher.non_blocking_capacity_factor = 0.8
+    return config
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_noresh(steps: int = 10) -> Trainer.Config:
+    """HybridEP arm with FSDP reshard_after_forward = "never".
+
+    141 GiB H200s run this arm at ~45% memory, so keeping unsharded params
+    resident after forward is affordable: removes the backward all-gather
+    (latency + 4% collective time). Pure comm policy — loss must be
+    bit-identical to the resharding arm.
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep(steps=steps)
+    config.parallelism.fsdp_reshard_after_forward = "never"
+    return config
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs4_nsys(steps: int = 8) -> Trainer.Config:
     """mbs4 arm wrapped for external nsys: model built but torch profiler OFF.
 
