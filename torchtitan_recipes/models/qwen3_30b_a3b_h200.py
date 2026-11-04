@@ -246,6 +246,23 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_noresh(steps: int = 10) -> Trainer
     return config
 
 
+def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08_ep4(steps: int = 10) -> Trainer.Config:
+    """cap0.8 best arm with EP4 inside FSDP16 instead of EP8.
+
+    EP8 on 16 ranks puts every expert group across both nodes — the nsys
+    profile showed inter-node AllToAll at ~50% of wall. ep=4 with the FSDP16
+    mesh intact (edp_shard = 16/4 = 4) makes each EP group 4 contiguous world
+    ranks = one node under torchrun/Slurm ordering, so dispatch/combine stays
+    NVLink-local. Cost: 2x expert params per GPU (32 vs 16 experts/rank).
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08(steps=steps)
+    # keep dp_shard=16 (FSDP16, same as EP8 arm); ep=4 splits the sparse mesh
+    # into 4 contiguous 4-rank chunks of the world — intra-node EP groups —
+    # with edp_shard=4 (each EP group spans 4 FSDP shards of expert weights).
+    config.parallelism.expert_parallel_degree = 4
+    return config
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs4_nsys(steps: int = 8) -> Trainer.Config:
     """mbs4 arm wrapped for external nsys: model built but torch profiler OFF.
 
