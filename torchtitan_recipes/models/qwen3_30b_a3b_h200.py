@@ -59,7 +59,9 @@ _SEQ_LEN = 4096
 # "varlen" (FA3) is the faster packed path but needs flash_attn_interface; the
 # nemo:26.08 container on sr2-2 ships FA2 only, so default to "flex" (core
 # torch, always available). Flip to "varlen" once FA3 is installed in the venv.
-ATTN_BACKEND = "flex"
+# FA3 (flash-attn-3 wheel, torch-ABI stable) is now installed in the cluster
+# venv; "varlen" is torchtitan's default backend and uses FA3 on sm90.
+ATTN_BACKEND = "varlen"
 # 2 x 4096: same tokens-per-microbatch-per-DP-rank as the Megatron MBS=2 arms
 _TOKENS_PER_MICROBATCH_PER_DP_RANK = 2 * _SEQ_LEN
 # Megatron anchors: 1-node GBS32 x 4096, 2-node GBS1024 x 4096
