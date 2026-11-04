@@ -1,0 +1,265 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Qwen3-30B-A3B pretraining recipes for H200 benchmarking.
+
+Parallelism follows the measured Megatron-Bridge H200 results for the same
+model (dispatch-latency-bound MoE): EP=8 with node-local expert groups,
+bf16 mixed precision, no FP8 on Hopper.
+
+Launch (from the torchtitan repo root):
+
+    # 1 node, 8x H200: FSDP8 + EP8, 131072 tokens/step (== GBS32 x seq4096)
+    NGPU=8 MODULE=torchtitan_recipes.models.qwen3_30b_a3b_h200 \
+        CONFIG=qwen3_30b_a3b_8gpu_h200_bench ./run_train.sh
+
+    # 2 nodes, 16x H200: FSDP16 + EP8, 4194304 tokens/step (== GBS1024 x seq4096).
+    # run_train.sh hardcodes single-node rendezvous, so launch torchrun directly
+    # (same flags, plus --nnodes/--node_rank/--master_addr/--master_port):
+    #   torchrun --nnodes=2 --node_rank={0,1} --nproc_per_node=8 \
+    #     --rdzv_backend c10d --rdzv_endpoint=<head>:29500 \
+    #     --local-ranks-filter 0 --role rank --tee 3 \
+    #     -m torchtitan.train \
+    #     --module torchtitan_recipes.models.qwen3_30b_a3b_h200 \
+    #     --config qwen3_30b_a3b_16gpu_h200_2n_bench
+    # (PYTORCH_ALLOC_CONF=expandable_segments:True as run_train.sh sets)
+
+Tokenizer (weights not needed for from-scratch pretraining):
+
+    python scripts/download_hf_assets.py --repo_id Qwen/Qwen3-30B-A3B --assets tokenizer
+
+Dry-run topology validation without GPUs:
+
+    NGPU=16 COMM_BACKEND=fake MODULE=torchtitan_recipes.models.qwen3_30b_a3b_h200 \
+        CONFIG=qwen3_30b_a3b_16gpu_h200_2n_bench ./run_train.sh
+"""
+
+from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data.text_datasets import DATASETS
+from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
+from torchtitan.components.optim import (
+    AdamW,
+    LRSchedulersContainer,
+    Optim,
+    OptimizersContainer,
+)
+from torchtitan.config import TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.qwen3 import build_model_config
+from torchtitan.trainer import Trainer
+
+from torchtitan_recipes.data import c4_document_capacity
+
+_SEQ_LEN = 4096
+# "varlen" (FA3) is the faster packed path but needs flash_attn_interface; the
+# nemo:26.08 container on sr2-2 ships FA2 only, so default to "flex" (core
+# torch, always available). Flip to "varlen" once FA3 is installed in the venv.
+ATTN_BACKEND = "flex"
+# 2 x 4096: same tokens-per-microbatch-per-DP-rank as the Megatron MBS=2 arms
+_TOKENS_PER_MICROBATCH_PER_DP_RANK = 2 * _SEQ_LEN
+# Megatron anchors: 1-node GBS32 x 4096, 2-node GBS1024 x 4096
+_TOKENS_PER_STEP_1N = 32 * _SEQ_LEN
+_TOKENS_PER_STEP_2N = 1024 * _SEQ_LEN
+
+
+def _base(
+    *,
+    tokens_per_step: int,
+    steps: int,
+    dataset: str,
+    tokens_per_microbatch_per_dp_rank: int = _TOKENS_PER_MICROBATCH_PER_DP_RANK,
+) -> Trainer.Config:
+    parallelism = ParallelismConfig(
+        data_parallel_shard_degree=-1,
+        expert_parallel_degree=8,
+        tensor_parallel_degree=1,
+        context_parallel_degree=1,
+        pipeline_parallel_degree=1,
+    )
+    model_config = build_model_config(
+        "30B-A3B", seq_len=_SEQ_LEN, attn_backend=ATTN_BACKEND, parallelism=parallelism
+    )
+    return Trainer.Config(
+        loss=ChunkedLossWrapper.Config(
+            loss_fn=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(model_config),
+            ),
+        ),
+        hf_assets_path="./assets/hf/Qwen3-30B-A3B",
+        model=model_config,
+        dataloader=GrainDataLoader.Config(
+            max_num_documents=c4_document_capacity(
+                tokens_per_microbatch_per_dp_rank
+            ),
+            dataset=ConcatThenSplitPackingConfig(dataset=DATASETS[dataset]),
+        ),
+        optim=Optim.Config(
+            optimizer=OptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=8e-4)]
+            ),
+            lr_scheduler=LRSchedulersContainer.Config(warmup_steps=600),
+        ),
+        training=TrainingConfig(
+            num_tokens_per_microbatch_per_dp_rank=(
+                tokens_per_microbatch_per_dp_rank
+            ),
+            num_tokens_per_train_step=tokens_per_step,
+            max_context_length=_SEQ_LEN,
+            steps=steps,
+            # AllToAllTokenDispatcher host-syncs during dispatch; accelerator
+            # graphs require the non-blocking HybridEP dispatcher. Disable for
+            # the default path (revisit graphs+HybridEP as a later perf arm).
+            disable_accelerator_graphs=True,
+        ),
+        parallelism=parallelism,
+        checkpointer=None,
+        activation_remat=FullActivationRematConfig(),
+    )
+
+
+def qwen3_30b_a3b_8gpu_h200(steps: int = 3000) -> Trainer.Config:
+    """1 node, 8x H200: FSDP8 + EP8. Requires NGPU=8."""
+    return _base(
+        tokens_per_step=_TOKENS_PER_STEP_1N,
+        steps=steps,
+        dataset="c4",
+    )
+
+
+def qwen3_30b_a3b_16gpu_h200_2n(steps: int = 3000) -> Trainer.Config:
+    """2 nodes, 16x H200: FSDP16 + EP8, node-local expert groups. Requires NGPU=8 x 2."""
+    return _base(
+        tokens_per_step=_TOKENS_PER_STEP_2N,
+        steps=steps,
+        dataset="c4",
+    )
+
+
+def qwen3_30b_a3b_8gpu_h200_bench(steps: int = 50) -> Trainer.Config:
+    """Throughput benchmark arm: 1 node, c4_test, 50 steps, no LR decay risk."""
+    config = qwen3_30b_a3b_8gpu_h200(steps=steps)
+    config.dataloader.dataset = ConcatThenSplitPackingConfig(
+        dataset=DATASETS["c4_test"]
+    )
+    return config
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_bench(steps: int = 50) -> Trainer.Config:
+    """Throughput benchmark arm: 2 nodes, c4_test, 50 steps."""
+    config = qwen3_30b_a3b_16gpu_h200_2n(steps=steps)
+    config.dataloader.dataset = ConcatThenSplitPackingConfig(
+        dataset=DATASETS["c4_test"]
+    )
+    return config
+
+
+def _mbs_sweep_arm(tokens_per_microbatch: int, steps: int = 10) -> Trainer.Config:
+    """2-node 16x H200, tokens/step fixed at GBS1024x4096, larger microbatch.
+
+    Accumulation shrinks proportionally (32 -> 16 -> 8 -> 4); GBS stays matched
+    to the Bridge anchors so s/step is directly comparable across arms.
+    """
+    assert _TOKENS_PER_STEP_2N % (tokens_per_microbatch * 16) == 0
+    config = qwen3_30b_a3b_16gpu_h200_2n(steps=steps)
+    config = _base(
+        tokens_per_step=_TOKENS_PER_STEP_2N,
+        steps=steps,
+        dataset="c4_test",
+        tokens_per_microbatch_per_dp_rank=tokens_per_microbatch,
+    )
+    return config
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs4(steps: int = 10) -> Trainer.Config:
+    """16384 tokens/mb/rank = Bridge MBS4-equivalent, accum 16."""
+    return _mbs_sweep_arm(4 * _SEQ_LEN, steps)
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs8(steps: int = 10) -> Trainer.Config:
+    """32768 tokens/mb/rank = Bridge MBS8-equivalent, accum 8."""
+    return _mbs_sweep_arm(8 * _SEQ_LEN, steps)
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs16(steps: int = 10) -> Trainer.Config:
+    """65536 tokens/mb/rank = Bridge MBS16-equivalent, accum 4."""
+    return _mbs_sweep_arm(16 * _SEQ_LEN, steps)
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep(steps: int = 10) -> Trainer.Config:
+    """mbs4 arm with the HybridEP dispatcher (deep_ep, TMA all-to-all).
+
+    Same GBS/microbatch as the AllToAll mbs4 arm — only the EP token
+    dispatch/combine path changes. Non-blocking mode (capacity 1.0) needs
+    accelerator graphs enabled, per the dispatcher docs.
+    """
+    from torchtitan.models.common.moe.token_dispatcher import (
+        AllToAllTokenDispatcher,
+        HybridEPTokenDispatcher,
+    )
+
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs4(steps=steps)
+    model = config.model
+    for layer in model.layers:
+        experts = layer.feed_forward.routed_experts
+        old = experts.token_dispatcher
+        # the mbs4 arm carries the plain AllToAll dispatcher (the TorchAO swap
+        # happens in the fp8 converter, not in this recipe)
+        assert isinstance(old, AllToAllTokenDispatcher.Config)
+        experts.token_dispatcher = HybridEPTokenDispatcher.Config(
+            num_experts=old.num_experts,
+            top_k=old.top_k,
+            non_blocking_capacity_factor=1.0,
+            pad_multiple=16,
+            hidden_dim=model.dim,
+            num_max_tokens_per_rank=4 * _SEQ_LEN,
+        )
+    config.training.disable_accelerator_graphs = False
+    return config
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs4_nsys(steps: int = 8) -> Trainer.Config:
+    """mbs4 arm wrapped for external nsys: model built but torch profiler OFF.
+
+    nsys (in the nemo container) wraps torchrun and captures CUDA/NVTX;
+    steps kept small so the trace stays manageable.
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs4(steps=steps)
+    config.metrics.log_freq = 1
+    return config
+
+
+def _fp8_experts(config: Trainer.Config) -> Trainer.Config:
+    """Convert routed-expert grouped GEMMs to dynamic rowwise FP8 (e4m3).
+
+    Experts only (~95% of FLOPs); attention/lm_head stay bf16. Requires the
+    torchao nightly in the venv and the torch-native kernel patch in
+    torchtitan_recipes.overrides.fp8_grouped_h200 (torchao's Triton kernels
+    are broken on Triton 3.9).
+    """
+    from torchtitan_recipes.overrides.fp8_grouped_h200 import (
+        FP8GroupedLinearConverter,
+    )
+
+    config.model = build_model_config(
+        "30B-A3B",
+        seq_len=_SEQ_LEN,
+        attn_backend=ATTN_BACKEND,
+        parallelism=config.parallelism,
+        converters=[FP8GroupedLinearConverter.Config()],
+    )
+    return config
+
+
+def qwen3_30b_a3b_8gpu_h200_fp8_bench(steps: int = 50) -> Trainer.Config:
+    """FP8-experts benchmark arm: 1 node, c4_test, 50 steps."""
+    return _fp8_experts(qwen3_30b_a3b_8gpu_h200_bench(steps=steps))
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_fp8_bench(steps: int = 50) -> Trainer.Config:
+    """FP8-experts benchmark arm: 2 nodes, c4_test, 50 steps."""
+    return _fp8_experts(qwen3_30b_a3b_16gpu_h200_2n_bench(steps=steps))
