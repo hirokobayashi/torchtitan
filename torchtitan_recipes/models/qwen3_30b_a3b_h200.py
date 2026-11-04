@@ -165,7 +165,6 @@ def _mbs_sweep_arm(tokens_per_microbatch: int, steps: int = 10) -> Trainer.Confi
     to the Bridge anchors so s/step is directly comparable across arms.
     """
     assert _TOKENS_PER_STEP_2N % (tokens_per_microbatch * 16) == 0
-    config = qwen3_30b_a3b_16gpu_h200_2n(steps=steps)
     config = _base(
         tokens_per_step=_TOKENS_PER_STEP_2N,
         steps=steps,
