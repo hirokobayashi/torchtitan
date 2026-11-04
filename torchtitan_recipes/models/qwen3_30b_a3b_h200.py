@@ -247,18 +247,19 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_noresh(steps: int = 10) -> Trainer
 
 
 def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08_ep4(steps: int = 10) -> Trainer.Config:
-    """cap0.8 best arm with EP4 inside FSDP16 instead of EP8.
+    """cap0.8 best arm with EP4 instead of EP8 (both intra-node groups).
 
-    EP8 on 16 ranks puts every expert group across both nodes — the nsys
-    profile showed inter-node AllToAll at ~50% of wall. ep=4 with the FSDP16
-    mesh intact (edp_shard = 16/4 = 4) makes each EP group 4 contiguous world
-    ranks = one node under torchrun/Slurm ordering, so dispatch/combine stays
-    NVLink-local. Cost: 2x expert params per GPU (32 vs 16 experts/rank).
+    Correction of an earlier hypothesis: EP8 groups were already intra-node
+    (row-major unflatten puts the ep axis innermost — EP groups are
+    consecutive rank chunks, {0-7}/{8-15} = one node each). The EP4 win
+    (+42.3%) comes from a 4-peer all-to-all instead of 8-peer — fewer
+    SendRecv pairs, half-size dispatch buffers, edp_shard 2->4 — not from
+    avoiding inter-node hops. Expert-weight FSDP (edp_shard axis) spans both
+    nodes in either config.
     """
     config = qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08(steps=steps)
-    # keep dp_shard=16 (FSDP16, same as EP8 arm); ep=4 splits the sparse mesh
-    # into 4 contiguous 4-rank chunks of the world — intra-node EP groups —
-    # with edp_shard=4 (each EP group spans 4 FSDP shards of expert weights).
+    # keep dp_shard=16 (FSDP16); ep=4 -> edp_shard=4, 4-peer all-to-all
+    # (vs 8-peer at ep=8), 32 local experts instead of 16.
     config.parallelism.expert_parallel_degree = 4
     return config
 
