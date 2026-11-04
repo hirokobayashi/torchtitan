@@ -56,10 +56,7 @@ from torchtitan.trainer import Trainer
 from torchtitan_recipes.data import c4_document_capacity
 
 _SEQ_LEN = 4096
-# "varlen" (FA3) is the faster packed path but needs flash_attn_interface; the
-# nemo:26.08 container on sr2-2 ships FA2 only, so default to "flex" (core
-# torch, always available). Flip to "varlen" once FA3 is installed in the venv.
-# FA3 (flash-attn-3 wheel, torch-ABI stable) is now installed in the cluster
+# FA3 (flash-attn-3 wheel, torch-ABI stable) is installed in the cluster
 # venv; "varlen" is torchtitan's default backend and uses FA3 on sm90.
 ATTN_BACKEND = "varlen"
 # 2 x 4096: same tokens-per-microbatch-per-DP-rank as the Megatron MBS=2 arms
