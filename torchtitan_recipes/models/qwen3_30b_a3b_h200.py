@@ -307,9 +307,10 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_defremat(steps: int = 10) -> Trainer.C
     to DefaultActivationRematConfig (save all regions except the routed-expert
     w13 grouped projection) was probed at mbs16, mbs8 and mbs4 (+per-mb graphs):
     all OOM (137-139.8 GiB). Cause: the MoE-path saves are top_k-expanded — the
-    w2-input save alone is ~1.7 GiB/layer at mbs8 (num_permuted_tokens x hidden),
-    ~82 GiB over 48 layers, and with accelerator graphs the saves live inside
-    per-graph private pools. Full remat is memory-REQUIRED at this scale;
+    w2-input save (num_permuted x 768) is ~1.2 GiB/layer at mbs8, ~58 GiB over
+    48 layers, on top of the 2048-wide routed-input pin during dispatch — and
+    with accelerator graphs the saves live inside per-graph private pools
+    (108.8 GiB measured). Full remat is memory-REQUIRED at this scale;
     recompute elimination is only viable with a smaller top_k-expansion
     (lower cap shrinks it but drops tokens) or a code-level selective policy
     (e.g. save attention-only, recompute MoE glue).
