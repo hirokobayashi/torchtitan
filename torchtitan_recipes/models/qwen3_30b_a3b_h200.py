@@ -293,14 +293,11 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_pmbgroup(steps: int = 10) -> Trainer.C
     """
     config = qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps=steps)
     config.training.accelerator_graph_per_microbatch_group = True
-    # compile the router's aux-loss local stats (per layer per microbatch
-    # [T,E] elementwise+reduction — currently eager)
-    config.model.local_compile.regions.append("moe_aux_loss")
+    # NOTE: the moe_aux_loss compiled region is a NO-OP for this model —
+    # Qwen3 uses aux_loss_type="batch_wise" (BatchWiseLoadBalanceLoss), whose
+    # eager [T,E] stats are inline in its forward, not the
+    # MicrobatchWiseLoadBalanceLoss path the "moe_aux_loss" region wraps.
     return config
-
-
-
-
 
 
 def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_defremat(steps: int = 10) -> Trainer.Config:
