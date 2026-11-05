@@ -274,6 +274,11 @@ def _ep4_arm_from_mbs(tokens_per_microbatch: int, steps: int = 10) -> Trainer.Co
     config = qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08_ep4(steps=steps)
     assert _TOKENS_PER_STEP_2N % (tokens_per_microbatch * 16) == 0
     config.training.num_tokens_per_microbatch_per_dp_rank = tokens_per_microbatch
+    # doc-aware packing: slot count must scale with the microbatch or rows get
+    # zero-padded (fewer real loss tokens) — mbs4's 32 slots would cap mbs8/16.
+    config.dataloader.max_num_documents = c4_document_capacity(
+        tokens_per_microbatch
+    )
     for layer in config.model.layers:
         layer.feed_forward.routed_experts.token_dispatcher.num_max_tokens_per_rank = (
             tokens_per_microbatch
