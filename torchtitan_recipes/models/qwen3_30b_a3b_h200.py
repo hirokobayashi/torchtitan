@@ -264,6 +264,21 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08_ep4(steps: int = 10) -> Trai
     return config
 
 
+def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4_cap06(steps: int = 10) -> Trainer.Config:
+    """Best config with capacity factor 0.6 (from 0.8).
+
+    The profile shows the single biggest aux item is the capacity-padded
+    permuted buffer: num_permuted_tokens = tokens x ep x top_k x factor =
+    838,860 rows x 2048 = 1.72B elements at cap0.8 — the 2.1ms giant
+    elementwise copies/fills this buffer several times per layer-microbatch.
+    Cap 0.6 shrinks it 25%. Risk: token drops if routing is skewed.
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4(steps=steps)
+    for layer in config.model.layers:
+        layer.feed_forward.routed_experts.token_dispatcher.non_blocking_capacity_factor = 0.6
+    return config
+
+
 def _ep4_arm_from_mbs(tokens_per_microbatch: int, steps: int = 10) -> Trainer.Config:
     """Best-arm recipe (HybridEP cap0.8 + FA3 + EP4) at a larger microbatch.
 
