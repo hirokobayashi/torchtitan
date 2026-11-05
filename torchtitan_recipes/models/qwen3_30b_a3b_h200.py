@@ -286,9 +286,10 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_pmbgroup(steps: int = 10) -> Trainer.C
     coarsest granularity, so the profile's device_sync slice is not replay
     boundaries. This arm flips to True (one graph per microbatch group): more
     boundaries, but each replay does its own FSDP reduction/reshard, which can
-    overlap the next group's compute. Costs an extra all-reduce per group and
-    is not bitwise identical to single-graph accumulation. A/B against the
-    mbs16-cap0.8 baseline (31.5 s/step, 8,330 tok/s/GPU, loss 7.99).
+    overlap the next group's compute. Not bitwise identical to single-graph
+    accumulation (measured loss agrees to 4 decimals); no HSDP here, so the
+    config's "extra all-reduce per group" caveat does not apply. A/B against
+    the mbs16-cap0.8 baseline (31.5 s/step, 8,330 tok/s/GPU, loss 7.99).
     """
     config = qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps=steps)
     config.training.accelerator_graph_per_microbatch_group = True
