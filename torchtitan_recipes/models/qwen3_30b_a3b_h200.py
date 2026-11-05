@@ -279,6 +279,20 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4_cap06(steps: int = 10) -> Trainer.Confi
     return config
 
 
+def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4_cap07(steps: int = 10) -> Trainer.Config:
+    """Best-config family between the two known points: cap 0.7.
+
+    cap 0.6 drops tokens (telemetry-confirmed, loss 9.03); cap 0.8 is clean
+    (loss 7.99-8.04). 0.7 probes whether the drop boundary sits above 0.7
+    while recovering part of the buffer saving (1.51B elements vs 1.72B at
+    0.8 / 1.29B at 0.6). The trainer's end-of-run telemetry gives the verdict.
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4(steps=steps)
+    for layer in config.model.layers:
+        layer.feed_forward.routed_experts.token_dispatcher.non_blocking_capacity_factor = 0.7
+    return config
+
+
 def _ep4_arm_from_mbs(tokens_per_microbatch: int, steps: int = 10) -> Trainer.Config:
     """Best-arm recipe (HybridEP cap0.8 + FA3 + EP4) at a larger microbatch.
 
