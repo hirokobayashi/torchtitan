@@ -296,6 +296,28 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_pmbgroup(steps: int = 10) -> Trainer.C
     return config
 
 
+
+
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_defremat(steps: int = 10) -> Trainer.Config:
+    """NEGATIVE RESULT: library-default remat OOMs at every microbatch size.
+
+    The recipe pins FullActivationRematConfig (recompute everything). Switching
+    to DefaultActivationRematConfig (save all regions except the routed-expert
+    w13 grouped projection) was probed at mbs16, mbs8 and mbs4 (+per-mb graphs):
+    all OOM (137-139.8 GiB). Cause: the MoE-path saves are top_k-expanded — the
+    w2-input save alone is ~1.7 GiB/layer at mbs8 (num_permuted_tokens x hidden),
+    ~82 GiB over 48 layers, and with accelerator graphs the saves live inside
+    per-graph private pools. Full remat is memory-REQUIRED at this scale;
+    recompute elimination is only viable with a smaller top_k-expansion
+    (lower cap shrinks it but drops tokens) or a code-level selective policy
+    (e.g. save attention-only, recompute MoE glue).
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_pmbgroup(steps=steps)
+    from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
+    config.activation_remat = DefaultActivationRematConfig()  # OOMs; see docstring
+    return config
 def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4_cap07(steps: int = 10) -> Trainer.Config:
     """Best-config family between the two known points: cap 0.7.
 
