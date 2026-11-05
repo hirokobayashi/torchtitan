@@ -264,6 +264,33 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08_ep4(steps: int = 10) -> Trai
     return config
 
 
+def _ep4_arm_from_mbs(tokens_per_microbatch: int, steps: int = 10) -> Trainer.Config:
+    """Best-arm recipe (HybridEP cap0.8 + FA3 + EP4) at a larger microbatch.
+
+    The original MBS sweep ran at EP8 where comm dominated and MBS scaling
+    was flat; at EP4 the all-to-all is 4-peer with half-size buffers, so the
+    compute/comm balance may favor larger microbatches now.
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08_ep4(steps=steps)
+    assert _TOKENS_PER_STEP_2N % (tokens_per_microbatch * 16) == 0
+    config.training.num_tokens_per_microbatch_per_dp_rank = tokens_per_microbatch
+    for layer in config.model.layers:
+        layer.feed_forward.routed_experts.token_dispatcher.num_max_tokens_per_rank = (
+            tokens_per_microbatch
+        )
+    return config
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4(steps: int = 10) -> Trainer.Config:
+    """MBS8 on the EP4 best-arm recipe, accum 8."""
+    return _ep4_arm_from_mbs(8 * _SEQ_LEN, steps)
+
+
+def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps: int = 10) -> Trainer.Config:
+    """MBS16 on the EP4 best-arm recipe, accum 4."""
+    return _ep4_arm_from_mbs(16 * _SEQ_LEN, steps)
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs4_nsys(steps: int = 8) -> Trainer.Config:
     """mbs4 arm wrapped for external nsys: model built but torch profiler OFF.
 
