@@ -279,6 +279,22 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4_cap06(steps: int = 10) -> Trainer.Confi
     return config
 
 
+def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_pmbgroup(steps: int = 10) -> Trainer.Config:
+    """Best arm (mbs16-cap0.8) with per-microbatch-group graph capture.
+
+    The default (False) captures ONE graph for the whole step — already the
+    coarsest granularity, so the profile's device_sync slice is not replay
+    boundaries. This arm flips to True (one graph per microbatch group): more
+    boundaries, but each replay does its own FSDP reduction/reshard, which can
+    overlap the next group's compute. Costs an extra all-reduce per group and
+    is not bitwise identical to single-graph accumulation. A/B against the
+    mbs16-cap0.8 baseline (31.5 s/step, 8,330 tok/s/GPU, loss 7.99).
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps=steps)
+    config.training.accelerator_graph_per_microbatch_group = True
+    return config
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4_cap07(steps: int = 10) -> Trainer.Config:
     """Best-config family between the two known points: cap 0.7.
 
