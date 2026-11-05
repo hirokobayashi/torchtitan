@@ -296,6 +296,16 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps: int = 10) -> Trainer.Config:
     return _ep4_arm_from_mbs(16 * _SEQ_LEN, steps)
 
 
+def qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4_nsys(steps: int = 8) -> Trainer.Config:
+    """Best config (mbs8 + HybridEP cap0.8 + FA3 + EP4) for external nsys.
+
+    Same as the bench arm (torch profiler stays OFF) — nsys wraps the run
+    externally. steps=8 to bound report size; capture window is set in the
+    sbatch (delay/duration), not here.
+    """
+    return qwen3_30b_a3b_16gpu_h200_2n_mbs8_ep4(steps=steps)
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs4_nsys(steps: int = 8) -> Trainer.Config:
     """mbs4 arm wrapped for external nsys: model built but torch profiler OFF.
 
