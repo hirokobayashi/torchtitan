@@ -365,6 +365,17 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps: int = 10) -> Trainer.Config:
     return _ep4_arm_from_mbs(16 * _SEQ_LEN, steps)
 
 
+def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_long(steps: int = 200) -> Trainer.Config:
+    """Final best config at 200 steps — long-run convergence validation.
+
+    Everything else in this file is 10-step runs; this one proves loss
+    parity, drop-freedom and throughput stability over real training.
+    ~1.7 h on 2 nodes (31.2 s/step); the end-of-run HybridEP drop telemetry
+    covers all ~38,400 dispatches (48 layers x 4 groups x 200 steps).
+    """
+    return qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_pmbgroup(steps=steps)
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_nsys(steps: int = 8) -> Trainer.Config:
     """Final best config (mbs16 + cap0.8 + per-mb graphs) for external nsys.
 
