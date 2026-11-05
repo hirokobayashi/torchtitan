@@ -510,11 +510,50 @@ class Trainer(Configurable):
             # balanced lifecycle handling.
             engine.close_profiler()
 
+        self._log_hybridep_drop_telemetry()
+
         if torch.distributed.get_rank() == 0:
             logger.info("Sleeping 2 seconds for other ranks to complete")
             time.sleep(2)
 
         logger.info("Training completed")
+
+    def _log_hybridep_drop_telemetry(self) -> None:
+        """Read the HybridEP non-blocking over-budget flag once at end of run.
+
+        Non-blocking dispatch drops tokens SILENTLY when routing overflows the
+        capacity buffer (checking mid-run would cost a D2H sync per dispatch).
+        The sticky flag is OR-accumulated on device; one end-of-run read costs
+        a single sync. Allreduce so rank 0's verdict covers every EP rank, and
+        log the verdict — a silent capacity exhaustion would otherwise make a
+        throughput number look valid while the training math diverged.
+        """
+        try:
+            from torchtitan.distributed.deepep import hybridep
+        except ImportError:
+            return
+        flag = hybridep.check_hybridep_over_budget()
+        if flag is None:
+            return
+        flag = flag.clone()
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MAX
+        )
+        if torch.distributed.get_rank() == 0:
+            if bool(flag.item()):
+                logger.warning(
+                    "HybridEP non-blocking dispatch DROPPED tokens at some "
+                    "point this run (capacity buffer overflowed on at least "
+                    "one rank). Throughput is valid for the configured buffer "
+                    "size, but the training math is NOT equivalent to a "
+                    "no-drop config: raise the capacity factor or treat the "
+                    "loss as a quality tradeoff."
+                )
+            else:
+                logger.info(
+                    "HybridEP drop telemetry: no capacity overflow — no "
+                    "tokens were dropped this run."
+                )
 
     def should_continue_training(self) -> bool:
         return self.engine.num_completed_steps < self.config.training.steps
