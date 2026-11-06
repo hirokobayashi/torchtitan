@@ -365,6 +365,49 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps: int = 10) -> Trainer.Config:
     return _ep4_arm_from_mbs(16 * _SEQ_LEN, steps)
 
 
+def qwen3_30b_a3b_gb200_4gpu_bf16(steps: int = 12) -> Trainer.Config:
+    """4xGB200 single pod: the H200 best-arm structure at world size 4.
+
+    Mirrors the MB GB200 anchor (gb200_driver_best.py): GBS1024 x 4096,
+    MBS4 (16,384 tok/mb/rank; accum = 1,048,576/16,384 = 64 — same as
+    MB's GBS1024 / 4 ranks / 4-per-mb), EP4 (all 128 experts across 4
+    GPUs), HybridEP non-blocking cap0.8, c4_test data. Attention backend
+    left at the recipe default (flash-attn-3 is H200-tuned; SM100 needs
+    its own build — the default path is safe for the first run).
+    """
+    from torchtitan.models.common.moe.token_dispatcher import (
+        AllToAllTokenDispatcher,
+        HybridEPTokenDispatcher,
+    )
+
+    config = _base(
+        tokens_per_step=_TOKENS_PER_STEP_2N,
+        steps=steps,
+        dataset="c4_test",
+        tokens_per_microbatch_per_dp_rank=4 * _SEQ_LEN,
+    )
+    config.parallelism.expert_parallel_degree = 4
+    model = config.model
+    for layer in model.layers:
+        experts = layer.feed_forward.routed_experts
+        old = experts.token_dispatcher
+        assert isinstance(old, AllToAllTokenDispatcher.Config)
+        experts.token_dispatcher = HybridEPTokenDispatcher.Config(
+            num_experts=old.num_experts,
+            top_k=old.top_k,
+            non_blocking_capacity_factor=0.8,
+            pad_multiple=16,
+            hidden_dim=model.dim,
+            num_max_tokens_per_rank=4 * _SEQ_LEN,
+        )
+    config.dataloader.max_num_documents = c4_document_capacity(4 * _SEQ_LEN)
+    # _base leaves accelerator graphs disabled (bf16 default); pmb graphs
+    # require them enabled or the trainer raises at init.
+    config.training.disable_accelerator_graphs = False
+    config.training.accelerator_graph_per_microbatch_group = True
+    return config
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_long(steps: int = 200) -> Trainer.Config:
     """Final best config at 200 steps — long-run convergence validation.
 
