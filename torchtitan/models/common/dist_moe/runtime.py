@@ -25,10 +25,19 @@ from dataclasses import dataclass
 from typing import Literal, TYPE_CHECKING
 
 import torch
-from torch.distributed.pipelining import (
-    analyze_pipeline_activation_liveness,
-    PipelineStageInfo,
+
+# torch 2.13 (nemo:26.08 on GB200) lacks analyze_pipeline_activation_liveness
+# (and possibly PipelineStageInfo); both are exercised only on pipeline-parallel
+# runs (pp>1), which this benchmark never uses. Import per-symbol with stubs so
+# the module loads on older torch.
+import torch.distributed.pipelining as _pl
+
+analyze_pipeline_activation_liveness = getattr(
+    _pl, "analyze_pipeline_activation_liveness", None
 )
+PipelineStageInfo = getattr(_pl, "PipelineStageInfo", None)
+if PipelineStageInfo is None:  # typing-only fallback for old torch
+    PipelineStageInfo = object
 from torch.distributed.pipelining.schedules import PipelineScheduleMulti
 from torch.utils.hooks import RemovableHandle
 

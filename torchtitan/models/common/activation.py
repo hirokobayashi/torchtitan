@@ -16,6 +16,19 @@ from torchtitan.config.function import Function
 from torchtitan.distributed.local_compile import local_compile
 
 
+def _inductor_supports_complex_cat_opt() -> bool:
+    """max_complex_pointwise_cat_inputs is a torch 2.15 inductor option."""
+    major, minor = (int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+    return (major, minor) >= (2, 15)
+
+
+def _complex_cat_option() -> dict:
+    """Inductor cat-fusion caps: +max_complex_* only where supported (2.15+)."""
+    opts = {"max_pointwise_cat_inputs": 0}
+    if _inductor_supports_complex_cat_opt():
+        opts["max_complex_pointwise_cat_inputs"] = 0
+    return opts
+
 class BinaryActivationFn(Function[torch.Tensor], ABC):
     """Base class for gated activations such as SwiGLU, applied to ``w13``'s output.
 
@@ -34,7 +47,7 @@ class BinaryActivationFn(Function[torch.Tensor], ABC):
         "fused_binary_activation",
         batch_invariant=True,
         recompile_limit=16,
-        options={"max_pointwise_cat_inputs": 0, "max_complex_pointwise_cat_inputs": 0},
+        options=_complex_cat_option(),
     )
     def __call__(
         self, gate_up: torch.Tensor, *, offsets: torch.Tensor | None = None

@@ -14,7 +14,11 @@ from functools import partial
 from typing import Any, cast, Literal
 
 import torch
-from torch.cuda._graph_annotations import get_kernel_annotations
+try:
+    from torch.cuda._graph_annotations import get_kernel_annotations
+except ImportError:  # torch 2.13: no graph-annotation support
+    def get_kernel_annotations():
+        return {}
 from torch.nn.attention.flex_attention import BlockMask
 from torch.utils import _pytree as pytree
 
@@ -295,16 +299,28 @@ class AcceleratorGraphManager:
         """Capture ``fn(*args)`` into a new graph and return the graph and output."""
         if utils.device_type == "cuda":
             cuda_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(
-                cuda_graph,
-                pool=self.graph_pool,
-                stream=cast(torch.cuda.Stream, self.stream),
-                enable_annotations=True,
-                annotation_config=annotation_config,
-                capture_error_mode="thread_local",
-            ):
-                output = fn(*args)
-            self.all_annotations.update(get_kernel_annotations())
+            # Graph annotations are a torch 2.15 feature; torch 2.13
+            # (nemo:26.08 on GB200) rejects both kwargs. Kernel annotations
+            # only feed the Cuspy profiler — capture works without them.
+            if "annotation_config" in _cuda_graph_params():
+                with torch.cuda.graph(
+                    cuda_graph,
+                    pool=self.graph_pool,
+                    stream=cast(torch.cuda.Stream, self.stream),
+                    enable_annotations=True,
+                    annotation_config=annotation_config,
+                    capture_error_mode="thread_local",
+                ):
+                    output = fn(*args)
+                self.all_annotations.update(get_kernel_annotations())
+            else:
+                with torch.cuda.graph(
+                    cuda_graph,
+                    pool=self.graph_pool,
+                    stream=cast(torch.cuda.Stream, self.stream),
+                    capture_error_mode="thread_local",
+                ):
+                    output = fn(*args)
             return cuda_graph, output
         graph = torch.accelerator.Graph(
             pool=self._graph_pool, capture_error_mode="thread_local"
@@ -365,6 +381,13 @@ def accelerator_graph_teardown() -> None:
 def get_accelerator_graph_annotations() -> dict[int, list[Any]]:
     """Return all kernel annotations accumulated across accelerator graph captures."""
     return accelerator_graph_manager.all_annotations
+
+
+def _cuda_graph_params() -> list[str]:
+    """Parameter names accepted by this torch's torch.cuda.graph."""
+    import inspect
+
+    return list(inspect.signature(torch.cuda.graph.__init__).parameters)
 
 
 def get_cuspy_cuda_graph_annotation_config(

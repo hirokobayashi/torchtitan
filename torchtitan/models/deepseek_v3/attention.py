@@ -13,6 +13,7 @@ import torch
 import torch_remat as remat
 
 from torchtitan.distributed.local_compile import local_compile
+from torchtitan.models.common.activation import _complex_cat_option
 from torchtitan.models.common.attention import (
     Attention,
     FlexAttentionMetadata,
@@ -169,8 +170,7 @@ class DeepSeekMLAAttention(Attention):
         "mla_qk",
         batch_invariant=True,
         options={
-            "max_pointwise_cat_inputs": 0,
-            "max_complex_pointwise_cat_inputs": 0,
+            **_complex_cat_option(),
             "triton.autotune_pointwise": False,
         },
     )

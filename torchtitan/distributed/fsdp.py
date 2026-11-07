@@ -253,6 +253,16 @@ def mixed_precision_policy(
             return None
         return torch.promote_types(param.dtype, param_dtype)
 
+    # param_dtype_override_fn is a torch 2.15 MixedPrecisionPolicy arg; torch
+    # 2.14 (nemo:26.10 on GB200) lacks it. It only widens preserve-dtype
+    # params, so dropping it on old torch just computes those in param_dtype.
+    import inspect
+
+    if "param_dtype_override_fn" not in inspect.signature(
+        MixedPrecisionPolicy.__init__
+    ).parameters:
+        param_dtype_override_fn = None
+
     return MixedPrecisionPolicy(
         param_dtype=param_dtype,
         reduce_dtype=reduce_dtype,
