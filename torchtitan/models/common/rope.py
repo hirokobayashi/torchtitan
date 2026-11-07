@@ -12,6 +12,7 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.distributed.local_compile import local_compile
+from torchtitan.models.common.activation import _complex_cat_option
 from torchtitan.models.base.module import Module
 
 __all__ = [
@@ -199,8 +200,7 @@ class ComplexRoPE(RoPE):
         batch_invariant=True,
         recompile_limit=32,
         options={
-            "max_pointwise_cat_inputs": 0,
-            "max_complex_pointwise_cat_inputs": 0,
+            **_complex_cat_option(),
             "triton.autotune_pointwise": False,
         },
     )

@@ -72,6 +72,7 @@ def _base(
     steps: int,
     dataset: str,
     tokens_per_microbatch_per_dp_rank: int = _TOKENS_PER_MICROBATCH_PER_DP_RANK,
+    attn_backend: str = ATTN_BACKEND,
 ) -> Trainer.Config:
     parallelism = ParallelismConfig(
         data_parallel_shard_degree=-1,
@@ -81,7 +82,7 @@ def _base(
         pipeline_parallel_degree=1,
     )
     model_config = build_model_config(
-        "30B-A3B", seq_len=_SEQ_LEN, attn_backend=ATTN_BACKEND, parallelism=parallelism
+        "30B-A3B", seq_len=_SEQ_LEN, attn_backend=attn_backend, parallelism=parallelism
     )
     return Trainer.Config(
         loss=ChunkedLossWrapper.Config(
@@ -371,9 +372,10 @@ def qwen3_30b_a3b_gb200_4gpu_bf16(steps: int = 12) -> Trainer.Config:
     Mirrors the MB GB200 anchor (gb200_driver_best.py): GBS1024 x 4096,
     MBS4 (16,384 tok/mb/rank; accum = 1,048,576/16,384 = 64 — same as
     MB's GBS1024 / 4 ranks / 4-per-mb), EP4 (all 128 experts across 4
-    GPUs), HybridEP non-blocking cap0.8, c4_test data. Attention backend
-    left at the recipe default (flash-attn-3 is H200-tuned; SM100 needs
-    its own build — the default path is safe for the first run).
+    GPUs), HybridEP non-blocking cap0.8, c4_test data. Attention: SM100
+    has neither FA3 nor FA4 wheels in nemo:26.08 (varlen needs FA4,
+    flash_attention's FLASH-in-flex needs flash_attn.cute), so this arm
+    uses plain "flex" (triton-backed flex_attention).
     """
     from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
@@ -385,6 +387,7 @@ def qwen3_30b_a3b_gb200_4gpu_bf16(steps: int = 12) -> Trainer.Config:
         steps=steps,
         dataset="c4_test",
         tokens_per_microbatch_per_dp_rank=4 * _SEQ_LEN,
+        attn_backend="flex",
     )
     config.parallelism.expert_parallel_degree = 4
     model = config.model

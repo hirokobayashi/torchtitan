@@ -270,6 +270,20 @@ def apply_fsdp_to_multimodal_encoder(
     fully_shard(encoder, **fsdp_config)
 
 
+def _fsdp_accepts_dp_mesh_dims() -> bool:
+    """Whether this torch's fully_shard auto-distributes plain params with
+    dp_mesh_dims.
+
+    Both torch 2.13 and 2.15 have the dp_mesh_dims kwarg, but 2.13 requires
+    all params to be pre-distributed DTensors when it is passed, while 2.15
+    auto-distributes plain tensors. The behavioral split landed in 2.14.
+    """
+    import torch
+
+    major, minor = (int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+    return (major, minor) >= (2, 14)
+
+
 def apply_fsdp_to_decoder(
     model: "Decoder",
     dp_mesh: DeviceMesh,
@@ -328,14 +342,32 @@ def apply_fsdp_to_decoder(
         param_dtype_override_fn: Optional callback that overrides ``param_dtype``
             for selected parameters.
     """
-    mp_policy = MixedPrecisionPolicy(
-        param_dtype=param_dtype,
-        reduce_dtype=reduce_dtype,
-        cast_forward_inputs=False,
-        param_dtype_override_fn=param_dtype_override_fn,
-    )
+    mp_policy_kwargs: dict[str, Any] = {
+        "param_dtype": param_dtype,
+        "reduce_dtype": reduce_dtype,
+        "cast_forward_inputs": False,
+    }
+    # param_dtype_override_fn is a torch 2.15 MixedPrecisionPolicy arg; torch
+    # 2.13 (nemo:26.08 on GB200) lacks it. It is only set by the RL generator,
+    # not by the pretraining benchmark, so dropping it there is a no-op.
+    if param_dtype_override_fn is not None:
+        import inspect
+
+        if "param_dtype_override_fn" in inspect.signature(
+            MixedPrecisionPolicy.__init__
+        ).parameters:
+            mp_policy_kwargs["param_dtype_override_fn"] = param_dtype_override_fn
+    mp_policy = MixedPrecisionPolicy(**mp_policy_kwargs)
     fsdp_config: dict[str, Any] = {"mesh": dp_mesh, "mp_policy": mp_policy}
     if dp_mesh_dims is not None:
+        # torch 2.13's fully_shard rejects plain (non-DTensor) params when
+        # dp_mesh_dims is passed ("all parameters must be DTensors on the full
+        # SPMD mesh"); 2.15 auto-distributes them. For cp==1 topologies the
+        # explicit flattening is a no-op (dp_shard is the only shard dim), so
+        # on old torch simply let FSDP infer the dims.
+        if not _fsdp_accepts_dp_mesh_dims():
+            dp_mesh_dims = None
+            edp_mesh_dims = None
         fsdp_config["dp_mesh_dims"] = dp_mesh_dims
     if cpu_offload:
         fsdp_config["offload_policy"] = CPUOffloadPolicy()

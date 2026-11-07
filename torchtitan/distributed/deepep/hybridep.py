@@ -25,7 +25,19 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from torch._library.opaque_object import CustomClassBase, register_opaque_type
+
+# CustomClassBase (opaque types flowing through torch.compile graphs) is a
+# torch 2.15 feature; torch 2.13 (nemo:26.08 on GB200) lacks it.
+try:
+    from torch._library.opaque_object import CustomClassBase, register_opaque_type
+
+    _HAS_OPAQUE = True
+except ImportError:
+    _HAS_OPAQUE = False
+    CustomClassBase = object
+
+    def register_opaque_type(*args, **kwargs):  # type: ignore[misc]
+        return None
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +75,8 @@ class DispatchHandle(CustomClassBase):
         return "DispatchHandle()", {"DispatchHandle": DispatchHandle}
 
 
-register_opaque_type(DispatchHandle, typ="reference")
+if _HAS_OPAQUE:
+    register_opaque_type(DispatchHandle, typ="reference")
 
 
 @dataclass
@@ -114,10 +127,18 @@ def _num_permuted_tokens_for_non_blocking(
 
 
 # Custom op registration for torch.compile and SAC compatibility
+#
+# torch 2.13 (nemo:26.08 on GB200) has no opaque-object custom-op support
+# (torch._library.opaque_object.CustomClassBase is 2.15+), so the dispatch op
+# cannot return a DispatchHandle there. Fallback for 2.13: return only the
+# tensors from the op and stash the raw deep_ep handle in _LAST_HANDLE
+# (per-rank sequential dispatch->combine pairing makes this safe). The
+# combine/bwd ops read _LAST_HANDLE instead of a handle argument, and
+# dispatch_tokens/combine_tokens build the DispatchState from the stash.
+_LAST_HANDLE: Any = None
 
 
-@torch.library.custom_op("hybridep::dispatch", mutates_args=(), device_types="cuda")
-def _dispatch_impl(
+def _dispatch_body(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -127,18 +148,13 @@ def _dispatch_impl(
     non_blocking: bool = False,
     moe_expert_capacity_factor: float | None = None,
     pad_multiple: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle]:
-    """
-    DeepEP's dispatch_with_permute needs to know the output buffer size
-    (num_permuted_tokens) for the fused permute kernel.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any]:
+    """Shared dispatch logic for both op variants.
 
-    * **non_blocking=True** — no D2H sync is allowed, so num_permuted_tokens
-      must be supplied upfront via moe_expert_capacity_factor.
-    * **non_blocking=False (blocking)** — DeepEP does cudaStreamSynchronize,
-      then reads tokens_per_expert from pinned CPU memory to compute the
-      exact num_permuted_tokens on the host.
+    Returns (hidden, scores, tokens_per_expert, raw_handle); the raw deep_ep
+    handle is also stashed in _LAST_HANDLE for the 2.13 combine/bwd ops.
     """
-    global _buffer
+    global _buffer, _LAST_HANDLE
     # pyrefly: ignore [bad-argument-type]
     group = dist.distributed_c10d._resolve_process_group(group_name)
     assert _buffer is not None, "HybridEP buffer must be initialized before dispatch"
@@ -162,7 +178,7 @@ def _dispatch_impl(
             ep_size,
             num_local_experts,
             topk_idx.shape[1],
-            moe_expert_capacity_factor,
+            moe_expert_capacity_factor,  # pyrefly: ignore [bad-argument-type]
             pad_multiple=pad_multiple,
         )
 
@@ -188,82 +204,33 @@ def _dispatch_impl(
     # The flag is accumulated on device instead, for reading after the step.
     if non_blocking:
         _record_over_budget(handle[-1])
+    _LAST_HANDLE = handle
 
     if scores is None:
         scores = torch.empty(0, device=x.device, dtype=torch.float32)
     if tokens_per_expert.device != x.device:
         tokens_per_expert = tokens_per_expert.to(x.device)
 
-    return hidden, scores, tokens_per_expert, DispatchHandle(value=handle)
+    return hidden, scores, tokens_per_expert, handle
 
 
-@_dispatch_impl.register_fake
-def _dispatch_fake(
+def _combine_body(
     x: torch.Tensor,
-    topk_idx: torch.Tensor,
-    topk_weights: torch.Tensor,
-    num_experts: int,
-    ep_size: int,
-    group_name: str,
-    non_blocking: bool = False,
-    moe_expert_capacity_factor: float | None = None,
-    pad_multiple: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle]:
-    """Fake dispatch for torch.compile tracing."""
-    num_local_experts = num_experts // ep_size
-    if non_blocking:
-        out_tokens = _num_permuted_tokens_for_non_blocking(
-            x.shape[0],
-            ep_size,
-            num_local_experts,
-            topk_idx.shape[1],
-            moe_expert_capacity_factor,  # pyrefly: ignore [bad-argument-type]
-            pad_multiple=pad_multiple,
-        )
-    else:
-        out_tokens = x.shape[0]
-    hidden = x.new_empty(out_tokens, x.shape[1])
-    scores = x.new_empty(out_tokens, dtype=torch.float32)
-    tpe = x.new_empty(num_local_experts, dtype=torch.int64)
-    return hidden, scores, tpe, DispatchHandle()
-
-
-@torch.library.custom_op("hybridep::combine", mutates_args=(), device_types="cuda")
-def _combine_impl(
-    x: torch.Tensor,
-    handle: DispatchHandle,
-    num_tokens: int,
+    handle: Any,
     pad_multiple: int | None = None,
 ) -> torch.Tensor:
-    """CUDA combine: reverse dispatch permutation via opaque handle."""
+    """CUDA combine: reverse dispatch permutation via the deep_ep handle."""
     global _buffer
     if _buffer is None:
         raise RuntimeError("HybridEP buffer not initialized.")
 
-    combined, _ = _buffer.combine_with_unpermute(hidden=x, handle=handle.value)
+    combined, _ = _buffer.combine_with_unpermute(hidden=x, handle=handle)
     return combined
 
 
-@_combine_impl.register_fake
-def _combine_fake(
-    x: torch.Tensor,
-    handle: DispatchHandle,
-    num_tokens: int,
-    pad_multiple: int | None = None,
-) -> torch.Tensor:
-    """Fake combine for torch.compile tracing."""
-    return x.new_empty(num_tokens, x.shape[1])
-
-
-# ============================================================================
-# Backward op implementations
-# ============================================================================
-
-
-@torch.library.custom_op("hybridep::dispatch_bwd", mutates_args=(), device_types="cuda")
-def _dispatch_bwd_impl(
+def _dispatch_bwd_body(
     grad_combined: torch.Tensor,
-    handle: DispatchHandle,
+    handle: Any,
     num_permuted_tokens: int,
     pad_multiple: int | None = None,
 ) -> torch.Tensor:
@@ -275,29 +242,17 @@ def _dispatch_bwd_impl(
     grad_x, _, _, _, _ = _buffer.dispatch_with_permute(
         hidden=grad_combined,
         scaling_factor=None,
-        handle=handle.value,
+        handle=handle,
         num_permuted_tokens=num_permuted_tokens,
         pad_multiple=pad_multiple,
     )
     return grad_x
 
 
-@_dispatch_bwd_impl.register_fake
-def _dispatch_bwd_fake(
-    grad_combined: torch.Tensor,
-    handle: DispatchHandle,
-    num_permuted_tokens: int,
-    pad_multiple: int | None = None,
-) -> torch.Tensor:
-    """Fake dispatch_bwd for torch.compile tracing."""
-    return grad_combined.new_empty(num_permuted_tokens, grad_combined.shape[1])
-
-
-@torch.library.custom_op("hybridep::combine_bwd", mutates_args=(), device_types="cuda")
-def _combine_bwd_impl(
+def _combine_bwd_body(
     grad_hidden: torch.Tensor,
     grad_scores: torch.Tensor,
-    handle: DispatchHandle,
+    handle: Any,
     num_tokens: int,
     num_experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -309,7 +264,7 @@ def _combine_bwd_impl(
     grad_x, grad_probs_dense = _buffer.combine_with_unpermute(
         hidden=grad_hidden,
         probs=grad_scores if grad_scores.numel() > 0 else None,
-        handle=handle.value,
+        handle=handle,
     )
     if grad_probs_dense is None:
         grad_probs_dense = torch.empty(
@@ -318,81 +273,295 @@ def _combine_bwd_impl(
     return grad_x, grad_probs_dense
 
 
-@_combine_bwd_impl.register_fake
-def _combine_bwd_fake(
-    grad_hidden: torch.Tensor,
-    grad_scores: torch.Tensor,
-    handle: DispatchHandle,
-    num_tokens: int,
-    num_experts: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fake combine_bwd for torch.compile tracing."""
-    hidden_dim = grad_hidden.shape[1]
-    grad_x = grad_hidden.new_empty(num_tokens, hidden_dim)
-    if grad_scores.numel() > 0:
-        grad_probs_dense = grad_hidden.new_empty(
-            num_tokens, num_experts, dtype=torch.float32
+if _HAS_OPAQUE:
+
+    @torch.library.custom_op("hybridep::dispatch", mutates_args=(), device_types="cuda")
+    def _dispatch_impl(
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        num_experts: int,
+        ep_size: int,
+        group_name: str,
+        non_blocking: bool = False,
+        moe_expert_capacity_factor: float | None = None,
+        pad_multiple: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle]:
+        hidden, scores, tpe, handle = _dispatch_body(
+            x, topk_idx, topk_weights, num_experts, ep_size, group_name,
+            non_blocking, moe_expert_capacity_factor, pad_multiple,
         )
-    else:
-        grad_probs_dense = grad_hidden.new_empty(0, dtype=torch.float32)
-    return grad_x, grad_probs_dense
+        return hidden, scores, tpe, DispatchHandle(value=handle)
 
+    @torch.library.custom_op("hybridep::combine", mutates_args=(), device_types="cuda")
+    def _combine_impl(
+        x: torch.Tensor,
+        handle: DispatchHandle,
+        num_tokens: int,
+        pad_multiple: int | None = None,
+    ) -> torch.Tensor:
+        del num_tokens
+        return _combine_body(x, handle.value, pad_multiple)
 
-def _dispatch_backward(ctx, grad_hidden, grad_scores, grad_tpe, grad_handle):
-    """Backward: gather gradients via combine_bwd op."""
-    if grad_hidden is None:
-        return None, None, None, None, None, None, None, None, None
-
-    (topk_idx,) = ctx.saved_tensors
-    num_tokens = topk_idx.shape[0]
-
-    grad_x, grad_probs_dense = torch.ops.hybridep.combine_bwd(
-        grad_hidden, grad_scores, ctx.dispatch_handle, num_tokens, ctx.num_experts
+    @torch.library.custom_op(
+        "hybridep::dispatch_bwd", mutates_args=(), device_types="cuda"
     )
-    grad_x = grad_x.to(ctx.input_dtype)
+    def _dispatch_bwd_impl(
+        grad_combined: torch.Tensor,
+        handle: DispatchHandle,
+        num_permuted_tokens: int,
+        pad_multiple: int | None = None,
+    ) -> torch.Tensor:
+        return _dispatch_bwd_body(
+            grad_combined, handle.value, num_permuted_tokens, pad_multiple
+        )
 
-    grad_weights = (
-        grad_probs_dense.gather(dim=1, index=topk_idx)
-        if grad_probs_dense.numel() > 0
-        else None
+    @torch.library.custom_op(
+        "hybridep::combine_bwd", mutates_args=(), device_types="cuda"
     )
-    # Gradients for: x, topk_idx, topk_weights, num_experts, ep_size, group,
-    #                non_blocking, moe_expert_capacity_factor, pad_multiple
-    return grad_x, None, grad_weights, None, None, None, None, None, None
+    def _combine_bwd_impl(
+        grad_hidden: torch.Tensor,
+        grad_scores: torch.Tensor,
+        handle: DispatchHandle,
+        num_tokens: int,
+        num_experts: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _combine_bwd_body(
+            grad_hidden, grad_scores, handle.value, num_tokens, num_experts
+        )
 
+    @_dispatch_impl.register_fake
+    def _dispatch_fake(
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        num_experts: int,
+        ep_size: int,
+        group_name: str,
+        non_blocking: bool = False,
+        moe_expert_capacity_factor: float | None = None,
+        pad_multiple: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle]:
+        """Fake dispatch for torch.compile tracing."""
+        num_local_experts = num_experts // ep_size
+        if non_blocking:
+            out_tokens = _num_permuted_tokens_for_non_blocking(
+                x.shape[0],
+                ep_size,
+                num_local_experts,
+                topk_idx.shape[1],
+                moe_expert_capacity_factor,  # pyrefly: ignore [bad-argument-type]
+                pad_multiple=pad_multiple,
+            )
+        else:
+            out_tokens = x.shape[0]
+        hidden = x.new_empty(out_tokens, x.shape[1])
+        scores = x.new_empty(out_tokens, dtype=torch.float32)
+        tpe = x.new_empty(num_local_experts, dtype=torch.int64)
+        return hidden, scores, tpe, DispatchHandle()
 
-def _dispatch_setup_context(ctx, inputs, output):
-    """Save context for dispatch backward."""
-    x, topk_idx, _, num_experts, _, _, _, _, _ = inputs
-    _, _, _, dispatch_handle = output
-    ctx.dispatch_handle = dispatch_handle
-    ctx.input_dtype = x.dtype
-    ctx.num_experts = num_experts
-    ctx.save_for_backward(topk_idx)
+    @_combine_impl.register_fake
+    def _combine_fake(
+        x: torch.Tensor,
+        handle: DispatchHandle,
+        num_tokens: int,
+        pad_multiple: int | None = None,
+    ) -> torch.Tensor:
+        return x.new_empty(num_tokens, x.shape[1])
 
+    @_dispatch_bwd_impl.register_fake
+    def _dispatch_bwd_fake(
+        grad_combined: torch.Tensor,
+        handle: DispatchHandle,
+        num_permuted_tokens: int,
+        pad_multiple: int | None = None,
+    ) -> torch.Tensor:
+        """Fake dispatch_bwd for torch.compile tracing."""
+        return grad_combined.new_empty(num_permuted_tokens, grad_combined.shape[1])
 
-def _combine_backward(ctx, grad_combined):
-    """Backward: scatter gradients via dispatch_bwd op."""
-    grad_x = torch.ops.hybridep.dispatch_bwd(
-        grad_combined, ctx.dispatch_handle, ctx.num_permuted_tokens, ctx.pad_multiple
+    @_combine_bwd_impl.register_fake
+    def _combine_bwd_fake(
+        grad_hidden: torch.Tensor,
+        grad_scores: torch.Tensor,
+        handle: DispatchHandle,
+        num_tokens: int,
+        num_experts: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fake combine_bwd for torch.compile tracing."""
+        hidden_dim = grad_hidden.shape[1]
+        grad_x = grad_hidden.new_empty(num_tokens, hidden_dim)
+        if grad_scores.numel() > 0:
+            grad_probs_dense = grad_hidden.new_empty(
+                num_tokens, num_experts, dtype=torch.float32
+            )
+        else:
+            grad_probs_dense = grad_hidden.new_empty(0, dtype=torch.float32)
+        return grad_x, grad_probs_dense
+
+else:
+
+    @torch.library.custom_op("hybridep::dispatch", mutates_args=(), device_types="cuda")
+    def _dispatch_impl(
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        num_experts: int,
+        ep_size: int,
+        group_name: str,
+        non_blocking: bool = False,
+        moe_expert_capacity_factor: float | None = None,
+        pad_multiple: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """torch 2.13 variant: 3-tensor return; raw handle in _LAST_HANDLE."""
+        hidden, scores, tpe, _ = _dispatch_body(
+            x, topk_idx, topk_weights, num_experts, ep_size, group_name,
+            non_blocking, moe_expert_capacity_factor, pad_multiple,
+        )
+        return hidden, scores, tpe
+
+    @torch.library.custom_op("hybridep::combine", mutates_args=(), device_types="cuda")
+    def _combine_impl(
+        x: torch.Tensor,
+        num_tokens: int,
+        pad_multiple: int | None = None,
+    ) -> torch.Tensor:
+        del num_tokens
+        assert _LAST_HANDLE is not None, "combine before dispatch"
+        return _combine_body(x, _LAST_HANDLE, pad_multiple)
+
+    @torch.library.custom_op(
+        "hybridep::dispatch_bwd", mutates_args=(), device_types="cuda"
     )
-    # Gradients for: x, handle, num_tokens, pad_multiple
-    return grad_x, None, None, None
+    def _dispatch_bwd_impl(
+        grad_combined: torch.Tensor,
+        num_permuted_tokens: int,
+        pad_multiple: int | None = None,
+    ) -> torch.Tensor:
+        assert _LAST_HANDLE is not None, "dispatch_bwd before dispatch"
+        return _dispatch_bwd_body(
+            grad_combined, _LAST_HANDLE, num_permuted_tokens, pad_multiple
+        )
+
+    @torch.library.custom_op(
+        "hybridep::combine_bwd", mutates_args=(), device_types="cuda"
+    )
+    def _combine_bwd_impl(
+        grad_hidden: torch.Tensor,
+        grad_scores: torch.Tensor,
+        num_tokens: int,
+        num_experts: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert _LAST_HANDLE is not None, "combine_bwd before dispatch"
+        return _combine_bwd_body(
+            grad_hidden, grad_scores, _LAST_HANDLE, num_tokens, num_experts
+        )
 
 
-def _combine_setup_context(ctx, inputs, output):
-    """Save context for combine backward."""
-    x, dispatch_handle, _num_tokens, pad_multiple = inputs
-    ctx.dispatch_handle = dispatch_handle
-    ctx.num_permuted_tokens = x.shape[0]
-    ctx.pad_multiple = pad_multiple
+# Backward plumbing: on 2.15 the custom ops carry DispatchHandle through
+# autograd via register_autograd; on 2.13 the handle lives in _LAST_HANDLE, so
+# the eager autograd Functions below capture it at forward time instead.
+if _HAS_OPAQUE:
 
+    def _dispatch_backward(ctx, grad_hidden, grad_scores, grad_tpe, grad_handle):
+        """Backward: gather gradients via combine_bwd op."""
+        if grad_hidden is None:
+            return None, None, None, None, None, None, None, None, None
 
-_dispatch_impl.register_autograd(
-    _dispatch_backward, setup_context=_dispatch_setup_context
-)
-_combine_impl.register_autograd(_combine_backward, setup_context=_combine_setup_context)
+        (topk_idx,) = ctx.saved_tensors
+        num_tokens = topk_idx.shape[0]
 
+        grad_x, grad_probs_dense = torch.ops.hybridep.combine_bwd(
+            grad_hidden, grad_scores, ctx.dispatch_handle, num_tokens, ctx.num_experts
+        )
+        grad_x = grad_x.to(ctx.input_dtype)
+
+        grad_weights = (
+            grad_probs_dense.gather(dim=1, index=topk_idx)
+            if grad_probs_dense.numel() > 0
+            else None
+        )
+        # Gradients for: x, topk_idx, topk_weights, num_experts, ep_size, group,
+        #                non_blocking, moe_expert_capacity_factor, pad_multiple
+        return grad_x, None, grad_weights, None, None, None, None, None, None
+
+    def _dispatch_setup_context(ctx, inputs, output):
+        """Save context for dispatch backward."""
+        x, topk_idx, _, num_experts, _, _, _, _, _ = inputs
+        _, _, _, dispatch_handle = output
+        ctx.dispatch_handle = dispatch_handle
+        ctx.input_dtype = x.dtype
+        ctx.num_experts = num_experts
+        ctx.save_for_backward(topk_idx)
+
+    def _combine_backward(ctx, grad_combined):
+        """Backward: scatter gradients via dispatch_bwd op."""
+        grad_x = torch.ops.hybridep.dispatch_bwd(
+            grad_combined, ctx.dispatch_handle, ctx.num_permuted_tokens, ctx.pad_multiple
+        )
+        # Gradients for: x, handle, num_tokens, pad_multiple
+        return grad_x, None, None, None
+
+    def _combine_setup_context(ctx, inputs, output):
+        """Save context for combine backward."""
+        x, dispatch_handle, _num_tokens, pad_multiple = inputs
+        ctx.dispatch_handle = dispatch_handle
+        ctx.num_permuted_tokens = x.shape[0]
+        ctx.pad_multiple = pad_multiple
+
+    _dispatch_impl.register_autograd(
+        _dispatch_backward, setup_context=_dispatch_setup_context
+    )
+    _combine_impl.register_autograd(_combine_backward, setup_context=_combine_setup_context)
+
+else:
+
+    def _dispatch_backward(ctx, grad_hidden, grad_scores, grad_tpe):
+        """Backward: gather gradients via combine_bwd op (3-output op)."""
+        if grad_hidden is None:
+            return None, None, None, None, None, None, None, None, None
+
+        (topk_idx,) = ctx.saved_tensors
+        num_tokens = topk_idx.shape[0]
+
+        grad_x, grad_probs_dense = torch.ops.hybridep.combine_bwd(
+            grad_hidden, grad_scores, num_tokens, ctx.num_experts
+        )
+        grad_x = grad_x.to(ctx.input_dtype)
+
+        grad_weights = (
+            grad_probs_dense.gather(dim=1, index=topk_idx)
+            if grad_probs_dense.numel() > 0
+            else None
+        )
+        # Gradients for: x, topk_idx, topk_weights, num_experts, ep_size, group,
+        #                non_blocking, moe_expert_capacity_factor, pad_multiple
+        return grad_x, None, grad_weights, None, None, None, None, None, None
+
+    def _dispatch_setup_context(ctx, inputs, output):
+        """Save context for dispatch backward."""
+        x, topk_idx, _, num_experts, _, _, _, _, _ = inputs
+        ctx.input_dtype = x.dtype
+        ctx.num_experts = num_experts
+        ctx.save_for_backward(topk_idx)
+
+    def _combine_backward(ctx, grad_combined):
+        """Backward: scatter gradients via dispatch_bwd op."""
+        grad_x = torch.ops.hybridep.dispatch_bwd(
+            grad_combined, ctx.num_permuted_tokens, ctx.pad_multiple
+        )
+        # Gradients for: x, num_tokens, pad_multiple
+        return grad_x, None, None
+
+    def _combine_setup_context(ctx, inputs, output):
+        """Save context for combine backward."""
+        x, _num_tokens, pad_multiple = inputs
+        ctx.num_permuted_tokens = x.shape[0]
+        ctx.pad_multiple = pad_multiple
+
+    _dispatch_impl.register_autograd(
+        _dispatch_backward, setup_context=_dispatch_setup_context
+    )
+    _combine_impl.register_autograd(_combine_backward, setup_context=_combine_setup_context)
 
 _NUM_SMS_DISPATCH = 16
 _NUM_SMS_COMBINE = 16
@@ -501,22 +670,37 @@ def dispatch_tokens(
     ep_size = group.size()
     group_name = group.group_name
 
-    (
-        hidden,
-        permuted_scores,
-        tokens_per_expert,
-        dispatch_handle,
-    ) = torch.ops.hybridep.dispatch(
-        hidden_states,
-        selected_experts_indices,
-        top_scores,
-        num_experts,
-        ep_size,
-        group_name,
-        non_blocking,
-        non_blocking_expert_capacity_factor,
-        pad_multiple,
-    )
+    if _HAS_OPAQUE:
+        (
+            hidden,
+            permuted_scores,
+            tokens_per_expert,
+            dispatch_handle,
+        ) = torch.ops.hybridep.dispatch(
+            hidden_states,
+            selected_experts_indices,
+            top_scores,
+            num_experts,
+            ep_size,
+            group_name,
+            non_blocking,
+            non_blocking_expert_capacity_factor,
+            pad_multiple,
+        )
+    else:
+        # torch 2.13: op returns 3 tensors; raw handle stashed in _LAST_HANDLE.
+        hidden, permuted_scores, tokens_per_expert = torch.ops.hybridep.dispatch(
+            hidden_states,
+            selected_experts_indices,
+            top_scores,
+            num_experts,
+            ep_size,
+            group_name,
+            non_blocking,
+            non_blocking_expert_capacity_factor,
+            pad_multiple,
+        )
+        dispatch_handle = _LAST_HANDLE
 
     # Routing scores are applied to expert outputs in combine_tokens.
     if permuted_scores is not None and permuted_scores.dtype != hidden.dtype:
@@ -542,9 +726,12 @@ def combine_tokens(
     if state.permuted_scores is not None:
         hidden_states = hidden_states * state.permuted_scores.reshape(-1, 1)
 
-    return torch.ops.hybridep.combine(
-        hidden_states, state.handle, state.num_tokens, pad_multiple
-    )
+    if _HAS_OPAQUE:
+        return torch.ops.hybridep.combine(
+            hidden_states, state.handle, state.num_tokens, pad_multiple
+        )
+    # torch 2.13: combine reads _LAST_HANDLE; num_tokens kept for schema parity.
+    return torch.ops.hybridep.combine(hidden_states, state.num_tokens, pad_multiple)
 
 
 def _record_over_budget(overflow_flag: torch.Tensor) -> None:

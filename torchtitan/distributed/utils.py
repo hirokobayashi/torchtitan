@@ -600,7 +600,12 @@ def set_pg_timeouts(
         for mesh in parallelism_context.get_all_one_dimensional_meshes().values()
     ] + [None]
     for group in groups:
-        torch.distributed.set_timeout(timeout, group)
+        # torch 2.13 (nemo:26.08 on GB200) lacks torch.distributed.set_timeout;
+        # pg timeouts there stay at the init value. Timeouts only matter for
+        # hang diagnostics, not for the benchmark's timing.
+        set_timeout = getattr(torch.distributed, "set_timeout", None)
+        if set_timeout is not None:
+            set_timeout(timeout, group)
 
 
 @torch.no_grad()

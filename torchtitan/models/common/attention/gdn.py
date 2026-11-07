@@ -28,12 +28,18 @@ from torchtitan.models.common.attn_gym import (
     causal_conv1d,
     chunk_gdn,
     ChunkGdnCudnnPacked,
-    ContextParallelRouting,
     is_missing_kernel,
     l2norm,
     recurrent_gdn,
     require_attn_gym,
 )
+
+try:  # torch 2.13's attn_gym.linear.context_parallel imports
+    from torchtitan.models.common.attn_gym import ContextParallelRouting
+except ImportError:
+    # all_gather_single (torch 2.15). GDN + context parallel is unsupported
+    # there; models without GDN layers never touch these kernels.
+    ContextParallelRouting = object  # typing placeholder; type hints only
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import Conv1d
 from torchtitan.models.common.norm import GatedRMSNorm
