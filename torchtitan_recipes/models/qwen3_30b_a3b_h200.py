@@ -394,7 +394,24 @@ def qwen3_30b_a3b_gb200_4gpu_bf16_2610(steps: int = 120) -> Trainer.Config:
     return _gb200_4gpu_arm(attn_backend="varlen", steps=steps)
 
 
-def _gb200_4gpu_arm(*, attn_backend: str, steps: int) -> Trainer.Config:
+def qwen3_30b_a3b_gb200_4gpu_bf16_2610_mbs2(steps: int = 120) -> Trainer.Config:
+    """The 26.10 arm at MBS2 (2x4096 tok/mb/rank, 32 accum groups) — the
+    config MB 0.7.0 used for its 49.5 s/it bf16 run. Same fixed workload
+    GBS1024x4096; only the microbatch split changes.
+    """
+    return _gb200_4gpu_arm(
+        attn_backend="varlen",
+        steps=steps,
+        tokens_per_microbatch_per_dp_rank=2 * _SEQ_LEN,
+    )
+
+
+def _gb200_4gpu_arm(
+    *,
+    attn_backend: str,
+    steps: int,
+    tokens_per_microbatch_per_dp_rank: int = 4 * _SEQ_LEN,
+) -> Trainer.Config:
     from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
         HybridEPTokenDispatcher,
@@ -404,7 +421,7 @@ def _gb200_4gpu_arm(*, attn_backend: str, steps: int) -> Trainer.Config:
         tokens_per_step=_TOKENS_PER_STEP_2N,
         steps=steps,
         dataset="c4_test",
-        tokens_per_microbatch_per_dp_rank=4 * _SEQ_LEN,
+        tokens_per_microbatch_per_dp_rank=tokens_per_microbatch_per_dp_rank,
         attn_backend=attn_backend,
     )
     config.parallelism.expert_parallel_degree = 4
@@ -419,7 +436,7 @@ def _gb200_4gpu_arm(*, attn_backend: str, steps: int) -> Trainer.Config:
             non_blocking_capacity_factor=0.8,
             pad_multiple=16,
             hidden_dim=model.dim,
-            num_max_tokens_per_rank=4 * _SEQ_LEN,
+            num_max_tokens_per_rank=tokens_per_microbatch_per_dp_rank,
         )
     config.dataloader.max_num_documents = c4_document_capacity(4 * _SEQ_LEN)
     # _base leaves accelerator graphs disabled (bf16 default); pmb graphs
