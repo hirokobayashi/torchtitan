@@ -406,6 +406,19 @@ def qwen3_30b_a3b_gb200_4gpu_bf16_2610_mbs2(steps: int = 120) -> Trainer.Config:
     )
 
 
+def qwen3_30b_a3b_gb200_4gpu_bf16_2610_nsys(steps: int = 8) -> Trainer.Config:
+    """The 26.10 best arm (MBS4 + varlen + pmb graphs) for external nsys.
+
+    Same as the bench arm — torch profiler stays OFF; nsys wraps the run
+    externally in the pod (delay/duration set in the yaml, targeting the
+    steady-state window after compile+graph capture). steps=8 bounds the
+    trace; log_freq=1 for per-step alignment with the nsys timeline.
+    """
+    config = qwen3_30b_a3b_gb200_4gpu_bf16_2610(steps=steps)
+    config.metrics.log_freq = 1
+    return config
+
+
 def _gb200_4gpu_arm(
     *,
     attn_backend: str,
