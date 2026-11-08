@@ -366,7 +366,7 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4(steps: int = 10) -> Trainer.Config:
     return _ep4_arm_from_mbs(16 * _SEQ_LEN, steps)
 
 
-def qwen3_30b_a3b_gb200_4gpu_bf16(steps: int = 12) -> Trainer.Config:
+def qwen3_30b_a3b_gb200_4gpu_bf16(steps: int = 120) -> Trainer.Config:
     """4xGB200 single pod: the H200 best-arm structure at world size 4.
 
     Mirrors the MB GB200 anchor (gb200_driver_best.py): GBS1024 x 4096,
@@ -375,8 +375,26 @@ def qwen3_30b_a3b_gb200_4gpu_bf16(steps: int = 12) -> Trainer.Config:
     GPUs), HybridEP non-blocking cap0.8, c4_test data. Attention: SM100
     has neither FA3 nor FA4 wheels in nemo:26.08 (varlen needs FA4,
     flash_attention's FLASH-in-flex needs flash_attn.cute), so this arm
-    uses plain "flex" (triton-backed flex_attention).
+    uses plain "flex" (triton-backed flex_attention). For nemo:26.10
+    (torch 2.14, FA4 present) use qwen3_30b_a3b_gb200_4gpu_bf16_2610.
     """
+    return _gb200_4gpu_arm(attn_backend="flex", steps=steps)
+
+
+def qwen3_30b_a3b_gb200_4gpu_bf16_2610(steps: int = 120) -> Trainer.Config:
+    """The 26.10 arm: same structure, recipe-default varlen attention.
+
+    nemo:26.10 (torch 2.14.0a0+nv26.09) has flash_attn.cute (FA4), so the
+    varlen backend works on SM100 — matching the H200 arms' backend. The
+    version-gated compat guards self-adapt on 2.14: dp_mesh_dims
+    auto-distribute, opaque-object HybridEP ops, and set_timeout
+    activate; graph annotations (2.15-only) and the inductor
+    max_complex_pointwise_cat_inputs option (2.15-only) stay off.
+    """
+    return _gb200_4gpu_arm(attn_backend="varlen", steps=steps)
+
+
+def _gb200_4gpu_arm(*, attn_backend: str, steps: int) -> Trainer.Config:
     from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
         HybridEPTokenDispatcher,
@@ -387,7 +405,7 @@ def qwen3_30b_a3b_gb200_4gpu_bf16(steps: int = 12) -> Trainer.Config:
         steps=steps,
         dataset="c4_test",
         tokens_per_microbatch_per_dp_rank=4 * _SEQ_LEN,
-        attn_backend="flex",
+        attn_backend=attn_backend,
     )
     config.parallelism.expert_parallel_degree = 4
     model = config.model
