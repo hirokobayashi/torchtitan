@@ -395,7 +395,7 @@ def qwen3_30b_a3b_gb200_4gpu_bf16_2610(steps: int = 120) -> Trainer.Config:
 
 
 def qwen3_30b_a3b_gb200_4gpu_bf16_2610_mbs2(steps: int = 120) -> Trainer.Config:
-    """The 26.10 arm at MBS2 (2x4096 tok/mb/rank, 32 accum groups) — the
+    """The 26.10 arm at MBS2 (2x4096 tok/mb/rank, 128 accum groups) — the
     config MB 0.7.0 used for its 49.5 s/it bf16 run. Same fixed workload
     GBS1024x4096; only the microbatch split changes.
     """
