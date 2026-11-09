@@ -419,6 +419,17 @@ def qwen3_30b_a3b_gb200_4gpu_bf16_2610_nsys(steps: int = 8) -> Trainer.Config:
     return config
 
 
+def qwen3_30b_a3b_gb200_4gpu_bf16_2608_nsys(steps: int = 8) -> Trainer.Config:
+    """The 26.08 arm (MBS4 + flex + pmb graphs) for external nsys — the
+    torch-2.13 counterpart of the 2610_nsys arm, for the version-diff
+    kernel comparison. Same wrapper contract: torch profiler OFF, nsys
+    wraps externally, steps=8, log_freq=1.
+    """
+    config = qwen3_30b_a3b_gb200_4gpu_bf16(steps=steps)
+    config.metrics.log_freq = 1
+    return config
+
+
 def _gb200_4gpu_arm(
     *,
     attn_backend: str,
