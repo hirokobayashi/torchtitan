@@ -430,6 +430,19 @@ def qwen3_30b_a3b_gb200_4gpu_bf16_2608_nsys(steps: int = 8) -> Trainer.Config:
     return config
 
 
+def qwen3_30b_a3b_gb200_8gpu_2pods_bf16_2610(steps: int = 120) -> Trainer.Config:
+    """8-GPU GB200 = 2 pods x 4 GPUs (K8s torchrun, FSDP8 + EP4).
+
+    Same recipe shape as the 4-GPU best arm (MBS4 = 4x4096 tok/mb/rank,
+    HybridEP cap0.8, varlen/FA4, pmb graphs) — only the world size
+    changes: data_parallel_shard stays -1 (resolves to 8 at runtime),
+    expert_parallel_degree stays 4 (4-peer all-to-all, 32 local experts,
+    edp_shard=2) mirroring the H200 finding that EP4 beats EP8 at this
+    scale. GBS1024x4096 fixed workload unchanged.
+    """
+    return _gb200_4gpu_arm(attn_backend="varlen", steps=steps)
+
+
 def _gb200_4gpu_arm(
     *,
     attn_backend: str,
