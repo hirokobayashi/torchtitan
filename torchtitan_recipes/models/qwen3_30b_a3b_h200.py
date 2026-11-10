@@ -443,6 +443,37 @@ def qwen3_30b_a3b_gb200_8gpu_2pods_bf16_2610(steps: int = 120) -> Trainer.Config
     return _gb200_4gpu_arm(attn_backend="varlen", steps=steps)
 
 
+def qwen3_30b_a3b_gb200_8gpu_2pods_bf16_2610_reshardnever(steps: int = 120) -> Trainer.Config:
+    """8-GPU arm with fsdp_reshard_after_forward='never' — halves the
+    cross-pod all-gathers (fwd all-gather only, no bwd re-all-gather) as
+    the first comm-reduction lever against the 670 s/step TCP-socket
+    bottleneck (memory cost: unsharded params resident; the 4-GPU run
+    used 75.3 GiB of 183 GiB so headroom exists)."""
+    config = qwen3_30b_a3b_gb200_8gpu_2pods_bf16_2610(steps=steps)
+    config.parallelism.fsdp_reshard_after_forward = "never"
+    return config
+
+
+def qwen3_30b_a3b_gb200_8gpu_2pods_bf16_2610_mbs16(steps: int = 120) -> Trainer.Config:
+    """8-GPU arm at MBS16 (16x4096 tok/mb/rank, 8 accum groups) — cuts the
+    cross-pod collective count 4x vs MBS4 (32 groups -> 8) while keeping
+    GBS1024x4096. Combines with reshard-never for the fewest possible
+    cross-pod collectives per step on the 10GbE pod fabric."""
+    config = qwen3_30b_a3b_gb200_8gpu_2pods_bf16_2610(steps=steps)
+    config.training.num_tokens_per_microbatch_per_dp_rank = 16 * _SEQ_LEN
+    config.dataloader.max_num_documents = c4_document_capacity(16 * _SEQ_LEN)
+    model = config.model
+    from torchtitan.models.common.moe.token_dispatcher import (
+        HybridEPTokenDispatcher,
+    )
+    for layer in model.layers:
+        experts = layer.feed_forward.routed_experts
+        dispatcher = experts.token_dispatcher
+        assert isinstance(dispatcher, HybridEPTokenDispatcher.Config)
+        dispatcher.num_max_tokens_per_rank = 16 * _SEQ_LEN
+    return config
+
+
 def _gb200_4gpu_arm(
     *,
     attn_backend: str,
