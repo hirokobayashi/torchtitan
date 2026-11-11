@@ -63,6 +63,11 @@ class Module(nn.Module, Configurable):
     # "vision_encoder.layers.0"). The activation offloader hooks these blocks.
     _remat_block_fqn: str = ""
 
+    @property
+    def sharding_config(self) -> ShardingConfig | None:
+        """The sharding config this module was built with."""
+        return self._sharding_config
+
     def remat_region_name(self, local_name: str) -> str:
         """Return a region's configured qualified name or its local name."""
         if self._remat_module_fqn:
@@ -441,10 +446,11 @@ class Module(nn.Module, Configurable):
         layout: SpmdType,
         parallelism_context: ParallelismContext,
     ) -> None:
-        """Reject parameter layouts that produce uneven TP or EP local shards."""
+        """Reject parameter layouts that produce uneven TP, CP, or EP local shards."""
         axis_types = _per_axis_types(layout)
         axis_sizes = {
             MeshAxisName.TP: parallelism_context.tp,
+            MeshAxisName.CP: parallelism_context.cp,
             MeshAxisName.EP: parallelism_context.ep,
         }
         for axis_name, axis_size in axis_sizes.items():
