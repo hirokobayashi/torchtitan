@@ -525,6 +525,29 @@ def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_long(steps: int = 200) -> Trainer.Conf
     return qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_pmbgroup(steps=steps)
 
 
+def qwen3_30b_a3b_32gpu_h200_4n_mbs16_ep4_bench(steps: int = 50) -> Trainer.Config:
+    """4 nodes (32x H200), tokens/step fixed at GBS1024x4096, best-arm structure.
+
+    Same recipe chain as the 2-node best arm (mbs16 + HybridEP cap0.8 + FA3
+    + EP4 + per-mb graphs); dp_shard=-1 auto-sizes to 32, so accum drops
+    4 -> 2 groups. tokens/step stays 4,194,304 for like-for-like comparison
+    against the 2-node 31.2 s/step anchor and MB's GBS1024 arms. EP groups
+    stay intra-node (consecutive rank chunks, 8 GPUs/node); edp_shard 8
+    spans all 4 nodes.
+    """
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_long(steps=steps)
+    return config
+
+
+def qwen3_30b_a3b_32gpu_h200_4n_mbs4_ep4_bench(steps: int = 50) -> Trainer.Config:
+    """4 nodes, MBS4 (Bridge-comparable): accum 8, same best-arm structure."""
+    config = qwen3_30b_a3b_16gpu_h200_2n_mbs4_hybridep_cap08_ep4(steps=steps)
+    config.dataloader.max_num_documents = c4_document_capacity(4 * _SEQ_LEN)
+    config.training.disable_accelerator_graphs = False
+    config.training.accelerator_graph_per_microbatch_group = True
+    return config
+
+
 def qwen3_30b_a3b_16gpu_h200_2n_mbs16_ep4_nsys(steps: int = 8) -> Trainer.Config:
     """Final best config (mbs16 + cap0.8 + per-mb graphs) for external nsys.
 
