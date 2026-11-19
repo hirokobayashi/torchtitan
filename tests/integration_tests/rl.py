@@ -25,6 +25,7 @@ from torchtitan_recipes.tests.rl.alphabet_sort import (
     rl_grpo_moe_debug_tp4_ep4_batch_invariant,
     rl_grpo_pp2_interleaved1f1b_fsdp2_gen_tp2,
     rl_grpo_qwen3_5_debug_tp2_batch_invariant,
+    rl_grpo_qwen3_8_flash_next_debug,
 )
 
 from tests.integration_tests import IntegrationTestDefinition
@@ -132,6 +133,15 @@ def build_b200_rl_test_list() -> list[IntegrationTestDefinition]:
         # here once RL's torch includes pytorch/pytorch#206398 (see
         # scripts/install_rl_env.sh). GPT-OSS sinks backpropagate through the
         # varlen lse, which needs that torch and FA4 (SM100).
+        _rl_test(
+            configs=[rl_grpo_qwen3_8_flash_next_debug],
+            test_descr=(
+                "RL GRPO Flash-Next FSDP2 trainer + TP2/EP2 generator "
+                "with compressed QSA and cached PLE decode graphs"
+            ),
+            test_name="rl_grpo_qwen3_8_flash_next_debug",
+            ngpu=4,
+        ),
         _rl_test(
             configs=[rl_grpo_moe_debug_dist_moe_tp2_ep4],
             test_descr=(
