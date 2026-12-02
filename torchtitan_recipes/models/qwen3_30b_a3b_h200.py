@@ -502,6 +502,18 @@ def qwen3_30b_a3b_gb200_4gpu_mxfp8_2610(steps: int = 120) -> Trainer.Config:
     return config
 
 
+def qwen3_30b_a3b_gb200_4gpu_mxfp8_2610_debug(steps: int = 5) -> Trainer.Config:
+    """Debug variant of the MXFP8 arm: graphs off, per-step logging.
+
+    Isolates NaN-under-graph-capture from eager numerics: if this runs
+    clean, the quant path breaks under CUDA graph replay, not in eager.
+    """
+    config = qwen3_30b_a3b_gb200_4gpu_mxfp8_2610(steps=steps)
+    config.training.disable_accelerator_graphs = True
+    config.metrics.log_freq = 1
+    return config
+
+
 def _gb200_4gpu_arm(
     *,
     attn_backend: str,
