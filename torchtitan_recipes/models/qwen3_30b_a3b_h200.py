@@ -474,6 +474,34 @@ def qwen3_30b_a3b_gb200_8gpu_2pods_bf16_2610_mbs16(steps: int = 120) -> Trainer.
     return config
 
 
+def qwen3_30b_a3b_gb200_4gpu_mxfp8_2610(steps: int = 120) -> Trainer.Config:
+    """GB200 4-GPU MXFP8 experts arm — TT's like-for-like answer to MB's mxfp8.
+
+    The 26.10 best-arm chain (MBS4 + varlen/FA4 + HybridEP cap0.8 + pmb
+    graphs) with routed-expert w13/w2 grouped GEMMs quantized to MXFP8 via
+    torchao (mxfp8_rceil: dynamic 1x32 activation scales, bf16 master
+    weights, torch._scaled_grouped_mm on sm_100). Dense attention/router
+    linears stay bf16 — the MXFP8LinearConverter path needs a torchao
+    newer than nemo:26.10's bundled 0.19.0+git (missing the 32x32
+    swizzled cast kernels), while the grouped-GEMM path works with it
+    as-is (verified on-device 2026-12-02).
+
+    MXFP8GroupedLinearConverter.convert() re-creates the HybridEP
+    dispatcher config with pad_multiple=128 (the sm_100 CuTeDSL quant
+    kernel's alignment requirement; was 16 for bf16) while preserving
+    non_blocking_capacity_factor / hidden_dim / num_max_tokens_per_rank.
+    """
+    from torchtitan.config.transform import MXFP8GroupedLinearConverter
+
+    config = _gb200_4gpu_arm(attn_backend="varlen", steps=steps)
+    config.model = (
+        MXFP8GroupedLinearConverter.Config(pad_multiple=128)
+        .build()
+        .convert(config.model)
+    )
+    return config
+
+
 def _gb200_4gpu_arm(
     *,
     attn_backend: str,
