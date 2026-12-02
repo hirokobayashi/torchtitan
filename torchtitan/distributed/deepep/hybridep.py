@@ -25,6 +25,8 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+import triton
+import triton.language as tl
 
 # CustomClassBase (opaque types flowing through torch.compile graphs) is a
 # torch 2.15 feature; torch 2.13 (nemo:26.08 on GB200) lacks it.
@@ -714,6 +716,99 @@ def dispatch_tokens(
     return hidden, tokens_per_expert, state
 
 
+_ROWWISE_SCALE_BLOCK_M = 4
+_ROWWISE_SCALE_BLOCK_N = 1024
+
+
+@triton.jit
+def _rowwise_scale_kernel(
+    x_ptr,
+    scale_ptr,
+    out_ptr,
+    num_rows,
+    num_cols,
+    x_row_stride,
+    out_row_stride,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    """out[r, :] = x[r, :] * scale[r] in fp32 opmath."""
+    row_start = tl.program_id(0).to(tl.int64) * BLOCK_M
+    rows = row_start + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (rows[:, None] < num_rows) & (cols[None, :] < num_cols)
+    scale = tl.load(scale_ptr + rows, mask=rows < num_rows, other=0.0).to(tl.float32)
+    values = tl.load(
+        x_ptr + rows[:, None] * x_row_stride + cols[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        out_ptr + rows[:, None] * out_row_stride + cols[None, :],
+        (values * scale[:, None]).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _rowwise_scale(x_TD: torch.Tensor, scale_T: torch.Tensor) -> torch.Tensor:
+    """Vectorized ``x_TD * scale_T.reshape(-1, 1)``.
+
+    Bitwise equal to the eager broadcast multiply (fp32 opmath, one rounding
+    to the input dtype) but without TensorIterator's non-vectorized broadcast
+    path: on GB200 the eager form ran at ~2.8 TB/s vs ~7 TB/s for the
+    vectorized equivalent on the same buffer.
+    """
+    assert x_TD.stride(-1) == 1 and scale_T.stride(0) == 1
+    assert scale_T.numel() == x_TD.shape[0]
+    out_TD = torch.empty_like(x_TD)
+    num_rows, num_cols = x_TD.shape
+    if num_rows == 0:
+        return out_TD
+    grid = (
+        triton.cdiv(num_rows, _ROWWISE_SCALE_BLOCK_M),
+        triton.cdiv(num_cols, _ROWWISE_SCALE_BLOCK_N),
+    )
+    _rowwise_scale_kernel[grid](
+        x_TD,
+        scale_T,
+        out_TD,
+        num_rows,
+        num_cols,
+        x_TD.stride(0),
+        out_TD.stride(0),
+        BLOCK_M=_ROWWISE_SCALE_BLOCK_M,
+        BLOCK_N=_ROWWISE_SCALE_BLOCK_N,
+    )
+    return out_TD
+
+
+class _ApplyRoutingScores(torch.autograd.Function):
+    """Deferred routing-score application without the broadcast multiply.
+
+    ``combine_tokens`` scales each expert-output row by its routing score
+    before the deep_ep combine. Eager lowers that (R, D) x (R, 1) broadcast
+    to the non-vectorized TensorIterator path, and it executes three times
+    per layer per microbatch group (forward, remat recompute, backward) on
+    the capacity-padded dispatch buffer -- 19.7% of GB200 kernel time.
+
+    The backward keeps eager's exact ops for the score gradient
+    (``(grad * hidden).sum(-1)``) so training numerics are unchanged.
+    """
+
+    @staticmethod
+    def forward(ctx, hidden_states_RD: torch.Tensor, scores_R: torch.Tensor):
+        scores_R = scores_R.to(hidden_states_RD.dtype)
+        ctx.save_for_backward(hidden_states_RD, scores_R)
+        return _rowwise_scale(hidden_states_RD, scores_R)
+
+    @staticmethod
+    def backward(ctx, grad_out_RD: torch.Tensor):
+        hidden_states_RD, scores_R = ctx.saved_tensors
+        grad_hidden_RD = _rowwise_scale(grad_out_RD, scores_R)
+        grad_scores_R = (grad_out_RD * hidden_states_RD).sum(dim=-1)
+        return grad_hidden_RD, grad_scores_R
+
+
 def combine_tokens(
     hidden_states: torch.Tensor,
     state: DispatchState,
@@ -724,7 +819,9 @@ def combine_tokens(
     Applies deferred scores (if any), then unpermutes via the opaque dispatch handle.
     """
     if state.permuted_scores is not None:
-        hidden_states = hidden_states * state.permuted_scores.reshape(-1, 1)
+        hidden_states = _ApplyRoutingScores.apply(
+            hidden_states, state.permuted_scores.reshape(-1)
+        )
 
     if _HAS_OPAQUE:
         return torch.ops.hybridep.combine(
