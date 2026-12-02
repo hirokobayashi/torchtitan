@@ -492,6 +492,7 @@ def qwen3_30b_a3b_gb200_4gpu_mxfp8_2610(steps: int = 120) -> Trainer.Config:
     non_blocking_capacity_factor / hidden_dim / num_max_tokens_per_rank.
     """
     from torchtitan.config.transform import MXFP8GroupedLinearConverter
+    from torchtitan.models.common.linear import GroupedLinear
 
     config = _gb200_4gpu_arm(attn_backend="varlen", steps=steps)
     config.model = (
@@ -499,6 +500,15 @@ def qwen3_30b_a3b_gb200_4gpu_mxfp8_2610(steps: int = 120) -> Trainer.Config:
         .build()
         .convert(config.model)
     )
+    # torchao's mxfp8 WGRAD (fp8 quantized operands + blocked-scale layout)
+    # produces 2^127-scale corrupted weight grads from step 2 under the
+    # HybridEP oversized capacity view (see RESULTS.md MXFP8 section);
+    # wgrad_with_hp computes the weight gradient in bf16 via plain
+    # torch._grouped_mm — the same path the bf16 arms run cleanly.
+    for _fqn, grouped_config, _parent, _attr in config.model.traverse(
+        GroupedLinear.Config
+    ):
+        grouped_config.recipe_name = "mxfp8_rceil_wgrad_with_hp"
     return config
 
 
