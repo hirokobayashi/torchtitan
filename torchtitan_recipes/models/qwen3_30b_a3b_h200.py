@@ -510,6 +510,7 @@ def qwen3_30b_a3b_gb200_4gpu_mxfp8_2610_debug(steps: int = 5) -> Trainer.Config:
     """
     config = qwen3_30b_a3b_gb200_4gpu_mxfp8_2610(steps=steps)
     config.training.disable_accelerator_graphs = True
+    config.training.accelerator_graph_per_microbatch_group = False
     config.metrics.log_freq = 1
     return config
 
