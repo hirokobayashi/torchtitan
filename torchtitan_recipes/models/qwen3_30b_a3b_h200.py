@@ -109,7 +109,6 @@ def _base(
                 tokens_per_microbatch_per_dp_rank
             ),
             num_tokens_per_train_step=tokens_per_step,
-            max_context_length=_SEQ_LEN,
             steps=steps,
             # AllToAllTokenDispatcher host-syncs during dispatch; accelerator
             # graphs require the non-blocking HybridEP dispatcher. Disable for
