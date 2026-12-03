@@ -258,17 +258,18 @@ def mixed_precision_policy(
     # params, so dropping it on old torch just computes those in param_dtype.
     import inspect
 
-    if "param_dtype_override_fn" not in inspect.signature(
+    mp_kwargs = {
+        "param_dtype": param_dtype,
+        "reduce_dtype": reduce_dtype,
+        "cast_forward_inputs": cast_forward_inputs,
+    }
+    if "param_dtype_override_fn" in inspect.signature(
         MixedPrecisionPolicy.__init__
     ).parameters:
-        param_dtype_override_fn = None
-
-    return MixedPrecisionPolicy(
-        param_dtype=param_dtype,
-        reduce_dtype=reduce_dtype,
-        cast_forward_inputs=cast_forward_inputs,
-        param_dtype_override_fn=param_dtype_override_fn if preserved else None,
-    )
+        mp_kwargs["param_dtype_override_fn"] = (
+            param_dtype_override_fn if preserved else None
+        )
+    return MixedPrecisionPolicy(**mp_kwargs)
 
 
 def maybe_store_frozen_params_in_param_dtype_(
