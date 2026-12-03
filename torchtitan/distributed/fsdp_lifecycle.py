@@ -85,7 +85,11 @@ def fsdp_partial_backwards(
         for owner in states
         for group in owner._fsdp_param_groups
     ]
-    manual_finalization = state_ctx.manual_backward_finalization
+    # torch 2.15 FSDPStateContext attribute; torch 2.14 (nemo:26.10 on GB200)
+    # lacks it and always auto-finalizes — default False preserves that.
+    manual_finalization = getattr(
+        state_ctx, "manual_backward_finalization", False
+    )
     defer_reduction = (
         manual_finalization
         or outer_backward_follows
