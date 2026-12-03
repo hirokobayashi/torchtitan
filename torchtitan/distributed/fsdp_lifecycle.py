@@ -94,7 +94,10 @@ def fsdp_partial_backwards(
         manual_finalization
         or outer_backward_follows
         and any(
-            policy.group._post_backward_pending
+            # _post_backward_pending is a torch 2.15 FSDPParamGroup attr;
+            # 2.14 (nemo:26.10 on GB200) tracks pending reductions in the
+            # hook chain instead — no pending state to consult.
+            getattr(policy.group, "_post_backward_pending", False)
             or policy.group._partial_reduce_output is not None
             for policy in policies
         )
